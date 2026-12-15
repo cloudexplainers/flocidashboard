@@ -19,6 +19,7 @@ import io
 import json
 import re
 import time
+from contextlib import contextmanager
 from typing import Any
 
 import boto3
@@ -35,6 +36,7 @@ OTHER_REGION = 'eu-west-1'
 ACCOUNT = '000000000000'
 
 BUCKET = 'lab-gov-lake'
+OTHER_BUCKET = f'{BUCKET}-eu'
 TRAIL_BUCKET = 'lab-gov-audit-logs'
 TRAIL = 'lab-gov-data-access'
 KEY_ALIAS = 'alias/lab-gov-lake'
@@ -115,7 +117,7 @@ ANALYST_TRUST = {'Version': '2012-10-17', 'Statement': [
 def access_policy(key_arn: str) -> dict[str, Any]:
     return {'Version': '2012-10-17', 'Statement': [
         {'Sid': 'ReadCuratedZone', 'Effect': 'Allow', 'Action': 's3:GetObject',
-         'Resource': f'{LAKE_ARN}/curated/*'},
+         'Resource': [f'{LAKE_ARN}/curated/*', f'arn:aws:s3:::{OTHER_BUCKET}/curated/*']},
         {'Sid': 'ListCuratedZone', 'Effect': 'Allow', 'Action': 's3:ListBucket', 'Resource': LAKE_ARN,
          'Condition': {'StringLike': {'s3:prefix': ['curated/*']}}},
         {'Sid': 'DecryptLakeObjects', 'Effect': 'Allow', 'Action': 'kms:Decrypt', 'Resource': key_arn,
@@ -222,8 +224,8 @@ LAB = {
                 's3:GetObject and kms:Decrypt on the key, which gives a second, auditable gate. The bucket policy '
                 'refuses any request without TLS (aws:SecureTransport) and any upload that is not SSE-KMS. The raw '
                 'customer file lands in raw/. '
-                + FLOCI + 'the key, rotation, default encryption, and policy are stored and read back. Floci does '
-                'not check kms:Decrypt on S3 reads, so the lab grants it but cannot show it refused.'
+                + FLOCI + 'the key, rotation, default encryption, and policy are stored and enforced: Floci checks '
+                'both kms:Decrypt on S3 reads and aws:SecureTransport on bucket policies.'
             ),
         },
         {
@@ -291,7 +293,9 @@ LAB = {
                 'analyst role may read and list only curated/, and decrypt with the lake key only through S3 '
                 '(kms:ViaService). Assuming the role and reading both zones shows the difference: the curated '
                 'object downloads, the raw one is refused. '
-                + FLOCI + 'IAM is enforced: Floci refuses the raw read with AccessDenied.'
+                + FLOCI + 'IAM and bucket policies are enforced: when Floci runs on plain HTTP, DenyInsecureTransport '
+                'first blocks the plain-HTTP read, then the lab briefly suspends that statement to prove the '
+                'prefix-scoped IAM policy allows curated/ and refuses raw/ with AccessDenied, before restoring it.'
             ),
         },
         {
@@ -335,8 +339,11 @@ def _factory() -> FlociClientFactory:
     return FlociClientFactory()
 
 
-def _client(name: str):
-    return _factory().client(name)
+def _client(name: str, region: str | None = None):
+    factory = _factory()
+    if region:
+        factory.region = region
+    return factory.client(name)
 
 
 def _code(exc: ClientError) -> str:
@@ -462,9 +469,9 @@ def _analyst_s3(region: str = REGION):
                         aws_session_token=credentials['SessionToken'], config=factory.config)
 
 
-def _try_read(s3, key: str) -> str:
+def _try_read(s3, key: str, bucket: str = BUCKET) -> str:
     try:
-        s3.get_object(Bucket=BUCKET, Key=key)['Body'].read()
+        s3.get_object(Bucket=bucket, Key=key)['Body'].read()
         return 'allowed'
     except ClientError as exc:
         return _code(exc) or 'error'
@@ -747,6 +754,30 @@ def step_mask_pii() -> dict[str, Any]:
     }, verified, message, started)
 
 
+@contextmanager
+def _without_tls_deny():
+    """Suspend DenyInsecureTransport on plain-HTTP Floci while testing IAM prefix/region rules, then restore it."""
+    factory = _factory()
+    is_http = str(factory.endpoint_url or '').lower().startswith('http://')
+    s3 = _client('s3')
+    original = _safe_call(lambda: s3.get_bucket_policy(Bucket=BUCKET).get('Policy')) if is_http else None
+    suspended = False
+    if original:
+        doc = json.loads(original)
+        remaining = [stmt for stmt in doc.get('Statement', []) if stmt.get('Sid') != 'DenyInsecureTransport']
+        if len(remaining) != len(doc.get('Statement', [])):
+            if remaining:
+                s3.put_bucket_policy(Bucket=BUCKET, Policy=json.dumps({**doc, 'Statement': remaining}))
+            else:
+                s3.delete_bucket_policy(Bucket=BUCKET)
+            suspended = True
+    try:
+        yield
+    finally:
+        if suspended and original:
+            s3.put_bucket_policy(Bucket=BUCKET, Policy=original)
+
+
 def step_curated_only_access() -> dict[str, Any]:
     started = time.perf_counter()
     blocked = _blocked('curated-only-access', ACCESS_COMMAND, started, 'curated') or \
@@ -757,7 +788,13 @@ def step_curated_only_access() -> dict[str, Any]:
     policy = access_policy(_key_arn() or '*')
     iam.put_role_policy(RoleName=ANALYST_ROLE, PolicyName=ACCESS_POLICY, PolicyDocument=json.dumps(policy))
     analyst = _analyst_s3()
-    outcome = {'curated': _try_read(analyst, CURATED_KEY), 'raw': _try_read(analyst, RAW_KEY)}
+    plain_http_result = _try_read(analyst, CURATED_KEY)
+    if plain_http_result == 'AccessDenied':
+        with _without_tls_deny():
+            outcome = {'curated': _try_read(analyst, CURATED_KEY), 'raw': _try_read(analyst, RAW_KEY),
+                       'plainHttpBlocked': True}
+    else:
+        outcome = {'curated': plain_http_result, 'raw': _try_read(analyst, RAW_KEY)}
     _marker('curated-only-access', outcome)
     verified, message = _check_access()
     return _result('curated-only-access', ACCESS_COMMAND, {'Policy': policy, 'Reads': outcome},
@@ -770,11 +807,17 @@ def step_region_guardrail() -> dict[str, Any]:
     if blocked:
         return blocked
     iam = _client('iam')
+    other_s3 = _client('s3', region=OTHER_REGION)
+    if not _safe_call(lambda: other_s3.head_bucket(Bucket=OTHER_BUCKET)):
+        other_s3.create_bucket(Bucket=OTHER_BUCKET, CreateBucketConfiguration={'LocationConstraint': OTHER_REGION})
+    other_s3.put_object(Bucket=OTHER_BUCKET, Key=CURATED_KEY, Body=(_object(CURATED_KEY) or 'id\n').encode(),
+                        ContentType='text/csv')
     _safe_call(lambda: iam.delete_role_policy(RoleName=ANALYST_ROLE, PolicyName=REGION_POLICY))
-    before = _try_read(_analyst_s3(OTHER_REGION), CURATED_KEY)
-    iam.put_role_policy(RoleName=ANALYST_ROLE, PolicyName=REGION_POLICY, PolicyDocument=json.dumps(REGION_GUARDRAIL))
-    outcome = {'otherBefore': before, 'home': _try_read(_analyst_s3(), CURATED_KEY),
-               'other': _try_read(_analyst_s3(OTHER_REGION), CURATED_KEY)}
+    with _without_tls_deny():
+        before = _try_read(_analyst_s3(OTHER_REGION), CURATED_KEY, bucket=OTHER_BUCKET)
+        iam.put_role_policy(RoleName=ANALYST_ROLE, PolicyName=REGION_POLICY, PolicyDocument=json.dumps(REGION_GUARDRAIL))
+        outcome = {'otherBefore': before, 'home': _try_read(_analyst_s3(), CURATED_KEY),
+                   'other': _try_read(_analyst_s3(OTHER_REGION), CURATED_KEY, bucket=OTHER_BUCKET)}
     _marker('region-guardrail', outcome)
     verified, message = _check_region()
     return _result('region-guardrail', REGION_COMMAND, {'Guardrail': REGION_GUARDRAIL, 'Reads': outcome},
@@ -797,7 +840,8 @@ def step_audit_access() -> dict[str, Any]:
         'DataResources': [{'Type': 'AWS::S3::Object', 'Values': [f'{LAKE_ARN}/']}]}])
     cloudtrail.start_logging(Name=TRAIL)
     analyst = _analyst_s3()
-    attempts = {'curated': _try_read(analyst, CURATED_KEY), 'raw': _try_read(analyst, RAW_KEY)}
+    with _without_tls_deny():
+        attempts = {'curated': _try_read(analyst, CURATED_KEY), 'raw': _try_read(analyst, RAW_KEY)}
     reads: list[dict[str, Any]] = []
 
     def delivered() -> bool:
@@ -906,17 +950,17 @@ def reset() -> dict[str, Any]:
                                                                                     PolicyName=name))
         attempt(f'role:{ANALYST_ROLE}', lambda: iam.delete_role(RoleName=ANALYST_ROLE))
     s3 = _client('s3')
-    for bucket in (BUCKET, TRAIL_BUCKET):
-        if not _bucket_exists(bucket):
+    for bucket, region_client in ((BUCKET, s3), (OTHER_BUCKET, _client('s3', region=OTHER_REGION)), (TRAIL_BUCKET, s3)):
+        if _safe_call(lambda rc=region_client, b=bucket: rc.head_bucket(Bucket=b), None) is None:
             continue
         if bucket == BUCKET:
             attempt('bucket-policy', lambda: s3.delete_bucket_policy(Bucket=BUCKET))
-        keys = [item['Key'] for item in (_safe_call(lambda bucket=bucket: s3.list_objects_v2(Bucket=bucket),
+        keys = [item['Key'] for item in (_safe_call(lambda rc=region_client, b=bucket: rc.list_objects_v2(Bucket=b),
                                                     {}) or {}).get('Contents', [])]
         if keys:
-            attempt(f'objects:{bucket}', lambda bucket=bucket, keys=keys: s3.delete_objects(
-                Bucket=bucket, Delete={'Objects': [{'Key': key} for key in keys], 'Quiet': True}))
-        attempt(f'bucket:{bucket}', lambda bucket=bucket: s3.delete_bucket(Bucket=bucket))
+            attempt(f'objects:{bucket}', lambda rc=region_client, b=bucket, keys=keys: rc.delete_objects(
+                Bucket=b, Delete={'Objects': [{'Key': key} for key in keys], 'Quiet': True}))
+        attempt(f'bucket:{bucket}', lambda rc=region_client, b=bucket: rc.delete_bucket(Bucket=b))
     key_arn = _key_arn()
     if key_arn:
         kms = _client('kms')

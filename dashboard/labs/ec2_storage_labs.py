@@ -195,7 +195,9 @@ LAB = {
                 f'A new volume is a raw block device: attach it as {DEVICE_1} (Nitro instances show it as '
                 '/dev/nvme1n1), create a filesystem once, mount it, and add it to /etc/fstab with nofail so the '
                 'instance still boots without it. How Floci emulates this: the attachment is a real loop device in '
-                'the instance container, so mkfs, mount, and the file are real.'
+                'the instance container, so mkfs, mount, and the file are real (Floci needs '
+                'FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true, set in docker-compose.yml, to mount block '
+                'devices inside the container).'
             ),
         },
         {
@@ -653,8 +655,10 @@ def step_attach_and_format() -> dict[str, Any]:
                 'Run': {'Status': status, 'Output': stdout, 'Error': stderr}}
     size = _size_gb(stdout)
     if status != 'Success' or ORDERS_LINE not in stdout:
+        hint = (' (set FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true on Floci)'
+                if 'permission denied' in stderr.lower() or 'operation not permitted' in stderr.lower() else '')
         return _result('attach-and-format', ATTACH_COMMAND, response, False,
-                       f'Formatting and mounting on {APP_1} failed ({status}): {stderr.strip()[:300]}', started)
+                       f'Formatting and mounting on {APP_1} failed ({status}): {stderr.strip()[:300]}{hint}', started)
     message = (f'{GP3_NAME} is mounted at {MOUNT_POINT} on {APP_1} ({size} GiB filesystem) and holds orders.csv. Floci '
                'backs the attachment with a real block device.')
     _marker('attach-and-format', {'message': message})

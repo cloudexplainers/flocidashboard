@@ -337,6 +337,18 @@ def _describe_lab_instance() -> dict[str, Any] | None:
     return instances[0] if instances else None
 
 
+def _wait_available(identifier: str, timeout: float = 120.0) -> dict[str, Any] | None:
+    """Wait until an asynchronously created RDS instance leaves 'creating' and becomes 'available'."""
+    deadline = time.monotonic() + timeout
+    while True:
+        instance = _instance(identifier)
+        if not instance or instance.get('DBInstanceStatus') not in {'creating', 'backing-up', 'modifying', 'rebooting'}:
+            return instance
+        if time.monotonic() >= deadline:
+            return instance
+        time.sleep(1.0)
+
+
 def _check_data_protection(instance: dict[str, Any] | None) -> tuple[bool, str]:
     if not instance:
         return False, f'DB instance {DB_IDENTIFIER} not found.'
@@ -375,7 +387,8 @@ def step_create_instance() -> dict[str, Any]:
             resp = rds.describe_db_instances(DBInstanceIdentifier=DB_IDENTIFIER)
         else:
             raise
-    verified, message = _check_data_protection(_describe_lab_instance())
+    instance = _wait_available(DB_IDENTIFIER)
+    verified, message = _check_data_protection(instance)
     if verified:
         marker('db', {'id': DB_IDENTIFIER})
     return result(
@@ -415,6 +428,7 @@ def step_describe_instance() -> dict[str, Any]:
 def step_modify_instance() -> dict[str, Any]:
     started = time.perf_counter()
     rds = client('rds')
+    _wait_available(DB_IDENTIFIER)
     resp = rds.modify_db_instance(
         DBInstanceIdentifier=DB_IDENTIFIER,
         AllocatedStorage=SCALED_STORAGE_GB,
@@ -441,6 +455,7 @@ def step_modify_instance() -> dict[str, Any]:
 def step_reboot_instance() -> dict[str, Any]:
     started = time.perf_counter()
     rds = client('rds')
+    _wait_available(DB_IDENTIFIER)
     resp = rds.reboot_db_instance(DBInstanceIdentifier=DB_IDENTIFIER)
     marker('rebooted', True)
     return result(
@@ -687,7 +702,7 @@ def step_create_primary() -> dict[str, Any]:
         lambda: rds.describe_db_instances(DBInstanceIdentifier=PRIMARY_ID),
         {'DBInstanceAlreadyExists', 'DBInstanceAlreadyExistsFault'},
     )
-    verified, message = _check_primary(_instance(PRIMARY_ID))
+    verified, message = _check_primary(_wait_available(PRIMARY_ID))
     return _resilience_result('create-multi-az-primary', CREATE_PRIMARY_COMMAND, response, verified, message, started)
 
 
@@ -720,11 +735,13 @@ def step_create_replica() -> dict[str, Any]:
         replica = _instance(REPLICA_ID)
         return _resilience_result('create-read-replica', CREATE_REPLICA_COMMAND, {'DBInstance': replica}, bool(replica),
                                   f'{REPLICA_ID} was created as a read replica and has since been promoted.', started)
+    _wait_available(PRIMARY_ID)
     response = _create_or_existing(
         lambda: rds.create_db_instance_read_replica(DBInstanceIdentifier=REPLICA_ID, SourceDBInstanceIdentifier=PRIMARY_ID),
         lambda: rds.describe_db_instances(DBInstanceIdentifier=REPLICA_ID),
         {'DBInstanceAlreadyExists', 'DBInstanceAlreadyExistsFault'},
     )
+    _wait_available(REPLICA_ID)
     verified, message = _check_replica_link()
     return _resilience_result('create-read-replica', CREATE_REPLICA_COMMAND, response, verified, message, started)
 
@@ -755,6 +772,7 @@ def _check_pitr(restored: dict[str, Any] | None) -> tuple[bool, str]:
 def step_restore_point_in_time() -> dict[str, Any]:
     started = time.perf_counter()
     rds = client('rds')
+    _wait_available(PRIMARY_ID)
     response = _create_or_existing(
         lambda: rds.restore_db_instance_to_point_in_time(
             SourceDBInstanceIdentifier=PRIMARY_ID,
@@ -764,7 +782,7 @@ def step_restore_point_in_time() -> dict[str, Any]:
         lambda: rds.describe_db_instances(DBInstanceIdentifier=PITR_ID),
         {'DBInstanceAlreadyExists', 'DBInstanceAlreadyExistsFault'},
     )
-    verified, message = _check_pitr(_instance(PITR_ID))
+    verified, message = _check_pitr(_wait_available(PITR_ID))
     return _resilience_result('restore-point-in-time', PITR_COMMAND, response, verified, message, started)
 
 
@@ -784,9 +802,10 @@ def _check_promoted() -> tuple[bool, str]:
 def step_promote_replica() -> dict[str, Any]:
     started = time.perf_counter()
     rds = client('rds')
-    replica = _instance(REPLICA_ID)
+    replica = _wait_available(REPLICA_ID)
     if replica and replica.get('ReadReplicaSourceDBInstanceIdentifier'):
         response = rds.promote_read_replica(DBInstanceIdentifier=REPLICA_ID, BackupRetentionPeriod=BACKUP_RETENTION_DAYS)
+        _wait_available(REPLICA_ID)
     else:
         # Not a replica (already promoted, or never created): report what Floci shows.
         response = {'DBInstance': replica}

@@ -400,3 +400,19 @@ class ResilienceLabTests(SimpleTestCase):
 
     def test_status_before_any_step_is_not_started(self):
         self.assertEqual(lab_status('rds', self.LAB)['status'], 'not_started')
+
+    def test_wait_available_polls_until_creating_instance_is_available(self):
+        from .labs import rds_labs
+
+        states = iter(['creating', 'creating', 'available'])
+        self.fake.instances['lab-async-db'] = {'DBInstanceIdentifier': 'lab-async-db', 'DBInstanceStatus': 'creating'}
+        original_describe = self.fake.describe_db_instances
+
+        def describe_progressing(DBInstanceIdentifier):
+            self.fake.instances[DBInstanceIdentifier]['DBInstanceStatus'] = next(states)
+            return original_describe(DBInstanceIdentifier)
+
+        with patch.object(self.fake, 'describe_db_instances', side_effect=describe_progressing), \
+                patch.object(rds_labs.time, 'sleep'):
+            result = rds_labs._wait_available('lab-async-db', timeout=5.0)
+        self.assertEqual(result['DBInstanceStatus'], 'available')

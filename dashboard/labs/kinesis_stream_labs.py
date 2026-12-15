@@ -16,7 +16,7 @@ import io
 import json
 import time
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -645,7 +645,7 @@ def step_produce_clicks() -> dict[str, Any]:
     blocked = _blocked('produce-clicks', PRODUCE_COMMAND, started, 'mapping')
     if blocked:
         return blocked
-    _marker('first-click-at', datetime.now(timezone.utc).isoformat())
+    _marker('first-click-at', (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat())
     put = _put(FIRST_BATCH)
     expected = expected_views(FIRST_BATCH)
     _wait(lambda: views() == expected, EVENT_WAIT_SECONDS, delay=2)

@@ -14,6 +14,10 @@ services:
       FLOCI_HOSTNAME: floci
       FLOCI_SERVICES_DOCKER_NETWORK: floci_default
       FLOCI_SERVICES_LAMBDA_HOT_RELOAD_ENABLED: ${FLOCI_SERVICES_LAMBDA_HOT_RELOAD_ENABLED:-true}
+      # Floci 2.7.0 defaults EC2 containers to unprivileged; privileged instances are needed to mount EBS loop devices.
+      FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES: ${FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES:-true}
+      # Disable VPC peering/TGW ipip tunnel routers by default (triggers a Linux 7.0.14-linuxkit Oops on Docker Desktop).
+      FLOCI_SERVICES_EC2_VPC_ROUTE_PROGRAMMING: ${FLOCI_SERVICES_EC2_VPC_ROUTE_PROGRAMMING:-false}
     volumes:
       - floci-data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock

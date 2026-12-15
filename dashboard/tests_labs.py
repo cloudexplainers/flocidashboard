@@ -2427,6 +2427,17 @@ class LabsRunnerTests(SimpleTestCase):
         )
         self.assertTrue(result['verified'])
 
+        s3.get_bucket_encryption.return_value = {
+            'ServerSideEncryptionConfiguration': {
+                'Rules': [{
+                    'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'},
+                    'BucketKeyEnabled': False,
+                    'BlockedEncryptionTypes': {'EncryptionType': ['SSE-C']},
+                }],
+            },
+        }
+        self.assertTrue(run_lab_step('s3', 'default-encryption', 'get-bucket-encryption')['verified'])
+
     @patch('dashboard.labs.FlociClientFactory')
     def test_s3_encryption_lab_uploads_record_after_default_enabled(self, factory_mock):
         s3 = MagicMock()

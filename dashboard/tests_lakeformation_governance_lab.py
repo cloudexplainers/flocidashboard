@@ -3,6 +3,7 @@ column grant and scans for PII itself. These tests cover those helpers, the poli
 
 import importlib
 import json
+from unittest.mock import MagicMock, patch
 
 from django.test import SimpleTestCase
 
@@ -34,6 +35,21 @@ class HelperTests(SimpleTestCase):
         self.assertIn('curated/', policy)
         self.assertNotIn('raw/*', policy)
         self.assertIn('aws:RequestedRegion', json.dumps(lab.REGION_GUARDRAIL))
+
+    def test_without_tls_deny_suspends_and_restores_policy_on_http_endpoints(self):
+        original = json.dumps(lab.bucket_policy())
+        s3 = MagicMock()
+        s3.get_bucket_policy.return_value = {'Policy': original}
+        factory = MagicMock(endpoint_url='http://localhost:14566')
+        factory.client.return_value = s3
+
+        with patch.object(lab, '_factory', return_value=factory):
+            with lab._without_tls_deny():
+                suspended = json.loads(s3.put_bucket_policy.call_args.kwargs['Policy'])
+                self.assertNotIn('DenyInsecureTransport', [s['Sid'] for s in suspended['Statement']])
+            restored = s3.put_bucket_policy.call_args.kwargs['Policy']
+        self.assertEqual(restored, original)
+        self.assertEqual(s3.put_bucket_policy.call_count, 2)
 
 
 class RegistrationTests(SimpleTestCase):

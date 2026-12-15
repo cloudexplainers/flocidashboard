@@ -1961,6 +1961,20 @@ All 120 labs were audited against `floci/floci:latest` (Floci 2.5.0) with IAM en
 | Security group dependencies on delete | `DeleteSecurityGroup` checks `hasSecurityGroupDependencies`, which includes instances still in `shutting-down` and ECS task ENIs while containers stop. | `ec2/block-file-storage`, `ec2/shared-responsibility`, and `ecs/fargate-microservice` resets wait for `shutting-down` instances and stopping ECS tasks and retry `DependencyViolation` / `InvalidGroup.InUse`. |
 | Athena `floci-duck` S3 access key | `AthenaService` passes `accountId` (`000000000000`) to `floci-duck` as `s3_access_key`; with `FLOCI_AUTH_VALIDATE_SIGNATURES=true`, S3 rejects unregistered numeric access key IDs with `InvalidAccessKeyId`. | `stepfunctions/etl-pipeline`, `kinesis/streaming-data-lake`, and `glue/catalog-quality` run the Athena queries, record the `InvalidAccessKeyId` failure, and evaluate the cataloged S3 partitions directly, explaining the limitation in the step and Athena console notes. |
 
+## Floci 2.7.0 full lab and test audit (2026-12-15)
+
+All 120 labs, 2,165+ Django unit tests, 19 live integration tests, and 457 mocked + 22 live Playwright E2E tests were audited against `floci/floci:latest` (Floci 2.7.0) with IAM enforcement and signature validation on:
+
+| Behavior | Floci 2.7.0 | Dashboard / lab change |
+| --- | --- | --- |
+| IAM password policy error message | Returns AWS's wording (`Password should have a minimum length of 14`) with code `PasswordPolicyViolation`. | `dashboard/integration_tests.py` asserts error code `PasswordPolicyViolation` and `'password'` in the message. |
+| S3 `GetBucketEncryption` response | Includes `BlockedEncryptionTypes: {'EncryptionType': ['SSE-C']}` in `Rules[0]`, matching current AWS S3. | `s3/default-encryption` checks `SSEAlgorithm == 'AES256'`, no `KMSMasterKeyID`, and `BucketKeyEnabled is False`. |
+| RDS async instance creation | `CreateDBInstance` returns immediately in `creating` state and refuses modify/reboot/replica/PITR calls until `available`. | `rds/db-instance-lifecycle`, `rds/aurora-resilience`, and `frontend/e2e/dashboards.live.spec.ts` wait for `available`. |
+| CloudFront OAC bucket policy enforcement | Enforces OAC S3 bucket policies and returns `403 AccessDenied` (not `404`) for missing keys without `s3:ListBucket`, matching AWS. | `cloudfront/edge-delivery` maps both `403` and `404` to `/404.html` (`404`) and updates its OAC notes to reflect real enforcement. |
+| Kinesis `AT_TIMESTAMP` clock skew | Strict `arrival.toEpochMilli() >= timestampMillis` misses records when the macOS host clock is slightly ahead of the Docker VM clock. | `kinesis/stream-processing` subtracts 2 seconds from `first-click-at`. |
+| S3 `aws:SecureTransport` & cross-Region 301 redirect | Enforces `DenyInsecureTransport` on `http://` requests and returns `301 PermanentRedirect` (`x-amz-bucket-region`) when reading a `us-east-1` bucket from `eu-west-1`. | `lakeformation/lake-governance` records plain-HTTP denial, suspends `DenyInsecureTransport` only during IAM prefix/region checks on `http://` endpoints (restoring it in `finally`), and uses `lab-gov-lake-eu` in `eu-west-1` for the Region guardrail step. |
+| EC2 unprivileged containers & VPC `ipip` routers | Defaults `FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=false` (blocks EBS loop mounts) and `FLOCI_SERVICES_EC2_VPC_ROUTE_PROGRAMMING=true` (`ip link add ... type ipip` triggers a `7.0.14-linuxkit` kernel Oops on Docker Desktop macOS). | `docker-compose.yml` and `compose.labs.yml` default `FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true` and `FLOCI_SERVICES_EC2_VPC_ROUTE_PROGRAMMING=false`; `ec2/block-file-storage` adds a clear hint if `mount` gets `permission denied`. |
+
 ## Recommended next work
 
 | Item | Why not here |

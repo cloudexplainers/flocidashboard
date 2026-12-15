@@ -164,7 +164,8 @@ LAB = {
             'command': DISTRIBUTION_COMMAND,
             'explanation': (
                 f'The default behavior sends pages to the site origin and redirects HTTP to HTTPS; {ASSETS_PATH} goes '
-                f'to the assets origin with the long TTL. A custom error response turns a 404 into a friendly page, '
+                'to the assets origin with the long TTL. Custom error responses turn 403 and 404 into a friendly 404 '
+                'page (when OAC grants only s3:GetObject without s3:ListBucket, S3 returns 403 for missing keys), '
                 f'and {PRICE_CLASS} serves only from North America and Europe edge locations to save cost. How Floci '
                 'emulates this: the distribution deploys at once and serves requests, but Floci accepts a behavior '
                 'that targets a missing origin and never redirects to HTTPS, so the step checks the configuration.'
@@ -177,8 +178,9 @@ LAB = {
             'explanation': (
                 'With OAC, each bucket policy allows the cloudfront.amazonaws.com service principal to call '
                 's3:GetObject only when AWS:SourceArn is this distribution, so another distribution (or a direct '
-                'request) cannot read the objects. How Floci emulates this: the policies are stored but not '
-                'evaluated for these reads, so the step checks each statement.'
+                'request) cannot read the objects. How Floci emulates this: Floci checks the OAC bucket policy on '
+                'S3 origin reads and returns 403 for missing keys when s3:ListBucket is not granted, as AWS does; '
+                'the step also checks each policy statement directly.'
             ),
         },
         {
@@ -530,8 +532,8 @@ def _check_distribution() -> tuple[bool, str]:
     if asset_behavior.get('TargetOriginId') != ASSETS_ORIGIN or asset_behavior.get('CachePolicyId') != assets.get('Id'):
         return False, f'{ASSETS_PATH} must go to {ASSETS_ORIGIN} with {ASSETS_POLICY}.'
     errors = {item.get('ErrorCode'): item for item in (config.get('CustomErrorResponses') or {}).get('Items') or []}
-    if (errors.get(404) or {}).get('ResponsePagePath') != '/404.html':
-        return False, 'A 404 must return /404.html.'
+    if (errors.get(404) or {}).get('ResponsePagePath') != '/404.html' or (errors.get(403) or {}).get('ResponsePagePath') != '/404.html':
+        return False, '403 and 404 must return /404.html.'
     if config.get('DefaultRootObject') != 'index.html' or config.get('PriceClass') != PRICE_CLASS:
         return False, f'The distribution must serve index.html for / and use {PRICE_CLASS}.'
     if not config.get('Enabled') or distribution.get('Status') != 'Deployed':
@@ -722,8 +724,10 @@ def _distribution_config(caller_reference: str) -> dict[str, Any]:
         'CacheBehaviors': {'Quantity': 1, 'Items': [
             {'PathPattern': ASSETS_PATH, 'TargetOriginId': ASSETS_ORIGIN, 'ViewerProtocolPolicy': 'redirect-to-https',
              'CachePolicyId': assets_id, 'Compress': True}]},
-        'CustomErrorResponses': {'Quantity': 1, 'Items': [
-            {'ErrorCode': 404, 'ResponsePagePath': '/404.html', 'ResponseCode': '404', 'ErrorCachingMinTTL': 60}]},
+        'CustomErrorResponses': {'Quantity': 2, 'Items': [
+            {'ErrorCode': 403, 'ResponsePagePath': '/404.html', 'ResponseCode': '404', 'ErrorCachingMinTTL': 60},
+            {'ErrorCode': 404, 'ResponsePagePath': '/404.html', 'ResponseCode': '404', 'ErrorCachingMinTTL': 60},
+        ]},
     }
 
 
@@ -775,7 +779,7 @@ def step_origin_bucket_policies() -> dict[str, Any]:
     response = {bucket: _bucket_policy(bucket) for bucket in (SITE_BUCKET, ASSETS_BUCKET)}
     verified, message = _check_bucket_policies()
     if verified:
-        message += ' Floci stores the policies without evaluating them for these reads, so the step checked them.'
+        message += ' Floci evaluates OAC bucket policies on S3 origin reads and returns 403 for missing keys without s3:ListBucket.'
     return _result('origin-bucket-policies', BUCKET_POLICY_COMMAND, response, verified, message, started)
 
 

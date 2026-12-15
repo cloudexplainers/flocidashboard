@@ -876,9 +876,13 @@ function rdsSdk(code: string, parameters: Record<string, string>) {
 }
 
 test('RDS live database workspace creates modifies reboots and deletes a reported instance', async ({ page }) => {
-  test.setTimeout(90_000);
+  test.setTimeout(120_000);
   const name = `ui-rds-${Date.now()}`;
   let created = false, deleted = false, csrf = '';
+  const instanceStatus = async () => {
+    const data = await (await page.request.get('/api/rds/')).json();
+    return data.instances?.find((db: any) => db.name === name)?.status;
+  };
   try {
     await page.goto('/rds/');
     csrf = await page.locator('meta[name="csrf-token"]').getAttribute('content') || '';
@@ -901,6 +905,7 @@ test('RDS live database workspace creates modifies reboots and deletes a reporte
     await expect(command).toHaveValue(/--dbname='appdb' --password$/);
     await page.reload();
     await expect(page.getByRole('tab', { name: 'Connectivity', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(instanceStatus, { timeout: 60_000 }).toBe('available');
     await page.getByRole('button', { name: 'Modify', exact: true }).click();
     await modal.getByLabel('New DB instance class (optional)', { exact: true }).fill('db.t3.small');
     await modal.getByRole('button', { name: 'Save modifications', exact: true }).click();

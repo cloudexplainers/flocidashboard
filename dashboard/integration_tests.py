@@ -196,7 +196,8 @@ class ConsoleFeatureLiveTests(SimpleTestCase):
         iam.create_user(UserName=self.name)
         self.addCleanup(lambda: iam.delete_user(UserName=self.name))
         weak = self.call('post', f'/api/iam/users/{self.name}/login-profile/', {'password': 'short'}, expect=400)
-        self.assertIn('policy', weak['error'].lower())
+        self.assertEqual(weak.get('code'), 'PasswordPolicyViolation')
+        self.assertIn('password', weak['error'].lower())
         for _ in range(10):
             if self.call('post', '/api/iam/credential-report/')['state'] == 'COMPLETE':
                 break

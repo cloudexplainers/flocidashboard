@@ -378,7 +378,7 @@ class EdgeDeliveryLabTests(SimpleTestCase):
         self.assertIn('anonymous read', message['private-origins'])
         self.assertIn('never caches', message['access-and-cache-policies'])
         self.assertIn('missing origin', message['distribution'])
-        self.assertIn('without evaluating', message['origin-bucket-policies'])
+        self.assertIn('OAC bucket policies', message['origin-bucket-policies'])
         self.assertIn('custom 404 page', message['serve-through-edge'])
         self.assertIn('even before the invalidation', message['invalidate'])
         self.assertIn('HEALTHY', message['global-accelerator'])

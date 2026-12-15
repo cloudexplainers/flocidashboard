@@ -1137,7 +1137,14 @@ def _verify_s3_default_encryption() -> dict[str, Any]:
         return {'status': 'failed', 'message': str(exc)}
 
     configuration = response.get('ServerSideEncryptionConfiguration', {})
-    if configuration == S3_SSE_S3_CONFIGURATION:
+    rules = configuration.get('Rules') or []
+    rule = rules[0] if len(rules) == 1 and isinstance(rules[0], dict) else {}
+    default_rule = rule.get('ApplyServerSideEncryptionByDefault') or {}
+    if (
+        default_rule.get('SSEAlgorithm') == 'AES256'
+        and not default_rule.get('KMSMasterKeyID')
+        and rule.get('BucketKeyEnabled') is False
+    ):
         return {
             'status': 'passed',
             'message': 'Default SSE-S3 encryption is configured with the AES256 algorithm.',
